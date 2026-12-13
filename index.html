@@ -140,7 +140,8 @@
 
             .price-tag-card > div:nth-child(2) { font-size: 10pt !important; padding: 1.5mm 2mm !important; }
 
-            .price-tag-card .text-\[17px\] { font-size: 14.5pt !important; letter-spacing: 0 !important; } /* Артикул строго в рамке */
+            .price-tag-card .text-\[17px\] { font-size: 14pt !important; letter-spacing: -0.3px !important; } /* Артикул строго в рамке */
+            .tag-qr-box { width: 11.5mm !important; height: 11.5mm !important; } /* QR-код артикула */
             .price-tag-card .text-\[11px\] { font-size: 11pt !important; line-height: 1.2 !important; } /* Наименование */
             .price-tag-card .text-\[8\.5px\] { font-size: 8.5pt !important; }
                         .price-tag-card .text-\[13px\] { font-size: 16.5pt !important; letter-spacing: -0.5px !important; white-space: nowrap !important; } /* Длина, ширина, площадь, за 1 м² */
@@ -525,6 +526,229 @@
         // =========================================================================
         // ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
         // =========================================================================
+
+        // =========================================================================
+        // КОМПАКТНЫЙ ОФЛАЙН-ГЕНЕРАТОР QR-КОДА (SVG + CANVAS) ДЛЯ АРТИКУЛА
+        // =========================================================================
+        const QRGen = (() => {
+            // Reed-Solomon GF(256)
+            const EXP = new Uint8Array(512), LOG = new Uint8Array(256);
+            let x = 1;
+            for (let i = 0; i < 255; i++) {
+                EXP[i] = x;
+                LOG[x] = i;
+                x = (x << 1) ^ (x & 0x80 ? 0x11d : 0);
+            }
+            for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255];
+
+            function gfMul(a, b) {
+                return a === 0 || b === 0 ? 0 : EXP[LOG[a] + LOG[b]];
+            }
+
+            function rsGenPoly(deg) {
+                let p = [1];
+                for (let i = 0; i < deg; i++) {
+                    const next = new Array(p.length + 1).fill(0);
+                    for (let j = 0; j < p.length; j++) {
+                        next[j] ^= p[j];
+                        next[j + 1] ^= gfMul(p[j], EXP[i]);
+                    }
+                    p = next;
+                }
+                return p;
+            }
+
+            function rsCompute(data, ecLen) {
+                const gen = rsGenPoly(ecLen);
+                const res = new Uint8Array(data.length + ecLen);
+                res.set(data);
+                for (let i = 0; i < data.length; i++) {
+                    const coef = res[i];
+                    if (coef !== 0) {
+                        for (let j = 0; j < gen.length; j++) {
+                            res[i + j] ^= gfMul(gen[j], coef);
+                        }
+                    }
+                }
+                return res.slice(data.length);
+            }
+
+            // Version 1 (21x21, ECC M: 16 data codewords, 10 ec codewords) & Version 2 (25x25, ECC M: 28 data, 16 ec)
+            function buildMatrix(text) {
+                const bytes = new TextEncoder().encode(String(text || ''));
+                if (!bytes.length || bytes.length > 26) return null;
+
+                const ver = bytes.length <= 14 ? 1 : 2;
+                const size = ver === 1 ? 21 : 25;
+                const dataCap = ver === 1 ? 16 : 28;
+                const ecLen = ver === 1 ? 10 : 16;
+
+                // Bit buffer: Byte mode (0100) + 8-bit length + data + terminator + padding
+                const bits = [];
+                const pushBits = (val, len) => {
+                    for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1);
+                };
+                pushBits(0b0100, 4);
+                pushBits(bytes.length, 8);
+                for (const b of bytes) pushBits(b, 8);
+                pushBits(0, Math.min(4, dataCap * 8 - bits.length));
+                while (bits.length % 8 !== 0) bits.push(0);
+
+                const codewords = [];
+                for (let i = 0; i < bits.length; i += 8) {
+                    let b = 0;
+                    for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+                    codewords.push(b);
+                }
+                const pads = [0xec, 0x11];
+                let pi = 0;
+                while (codewords.length < dataCap) {
+                    codewords.push(pads[pi++ % 2]);
+                }
+                const ec = rsCompute(codewords, ecLen);
+                const fullBytes = [...codewords, ...ec];
+                const fullBits = [];
+                for (const b of fullBytes) {
+                    for (let i = 7; i >= 0; i--) fullBits.push((b >>> i) & 1);
+                }
+
+                // Grid: 0 = white, 1 = black, -1 = unset
+                const grid = Array.from({ length: size }, () => new Int8Array(size).fill(-1));
+                const func = Array.from({ length: size }, () => new Uint8Array(size));
+
+                function setFunc(r, c, val) {
+                    if (r >= 0 && r < size && c >= 0 && c < size) {
+                        grid[r][c] = val;
+                        func[r][c] = 1;
+                    }
+                }
+
+                function drawFinder(r0, c0) {
+                    for (let dr = -1; dr <= 7; dr++) {
+                        for (let dc = -1; dc <= 7; dc++) {
+                            const r = r0 + dr, c = c0 + dc;
+                            if (r < 0 || r >= size || c < 0 || c >= size) continue;
+                            const in7 = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+                            const black = in7 && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+                            setFunc(r, c, black ? 1 : 0);
+                        }
+                    }
+                }
+
+                drawFinder(0, 0);
+                drawFinder(0, size - 7);
+                drawFinder(size - 7, 0);
+
+                // Alignment pattern for Version 2 at (18, 18) -> center (18,18) -> top-left (16,16)
+                if (ver === 2) {
+                    for (let dr = -2; dr <= 2; dr++) {
+                        for (let dc = -2; dc <= 2; dc++) {
+                            const black = Math.abs(dr) === 2 || Math.abs(dc) === 2 || (dr === 0 && dc === 0);
+                            setFunc(18 + dr, 18 + dc, black ? 1 : 0);
+                        }
+                    }
+                }
+
+                // Timing patterns
+                for (let i = 8; i < size - 8; i++) {
+                    if (!func[6][i]) setFunc(6, i, i % 2 === 0 ? 1 : 0);
+                    if (!func[i][6]) setFunc(i, 6, i % 2 === 0 ? 1 : 0);
+                }
+
+                // Reserve format info & dark module
+                setFunc(size - 8, 8, 1);
+                for (let i = 0; i <= 8; i++) {
+                    if (!func[8][i]) setFunc(8, i, 0);
+                    if (!func[i][8]) setFunc(i, 8, 0);
+                }
+                for (let i = 0; i < 8; i++) {
+                    if (!func[8][size - 1 - i]) setFunc(8, size - 1 - i, 0);
+                    if (i < 7 && !func[size - 1 - i][8]) setFunc(size - 1 - i, 8, 0);
+                }
+
+                // Place data bits (mask 0: (r + c) % 2 === 0)
+                let bitIdx = 0;
+                let up = true;
+                for (let col = size - 1; col >= 1; col -= 2) {
+                    if (col === 6) col--;
+                    for (let i = 0; i < size; i++) {
+                        const r = up ? size - 1 - i : i;
+                        for (let dc = 0; dc < 2; dc++) {
+                            const c = col - dc;
+                            if (!func[r][c]) {
+                                const rawBit = bitIdx < fullBits.length ? fullBits[bitIdx++] : 0;
+                                const masked = ((r + c) % 2 === 0) ? (rawBit ^ 1) : rawBit;
+                                grid[r][c] = masked;
+                            }
+                        }
+                    }
+                    up = !up;
+                }
+
+                // Format info for ECC M (00) + Mask 0 (000) -> 15-bit BCH + XOR 0x5412 = 0x5412? Wait:
+                // Data = 00000 -> BCH = 0000000000 -> 0 ^ 0x5412 = 0x5412 (0b101010000010010)
+                const fmt = 0x5412;
+                const fmtBits = [];
+                for (let i = 14; i >= 0; i--) fmtBits.push((fmt >>> i) & 1);
+
+                // Top-left format
+                const tlCoords = [
+                    [8,0],[8,1],[8,2],[8,3],[8,4],[8,5],[8,7],[8,8],
+                    [7,8],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8]
+                ];
+                tlCoords.forEach(([r, c], idx) => { grid[r][c] = fmtBits[idx]; });
+
+                // Bottom-left & top-right format
+                for (let i = 0; i < 7; i++) grid[size - 1 - i][8] = fmtBits[i];
+                for (let i = 0; i < 8; i++) grid[8][size - 8 + i] = fmtBits[7 + i];
+
+                return grid;
+            }
+
+            function toSVG(text) {
+                const grid = buildMatrix(text);
+                if (!grid) return '';
+                const n = grid.length;
+                const q = 2; // quiet zone modules
+                const total = n + q * 2;
+                let rects = '';
+                for (let r = 0; r < n; r++) {
+                    for (let c = 0; c < n; c++) {
+                        if (grid[r][c] === 1) {
+                            rects += `<rect x="${c + q}" y="${r + q}" width="1" height="1"/>`;
+                        }
+                    }
+                }
+                return `<svg viewBox="0 0 ${total} ${total}" xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges" class="w-full h-full block bg-white"><rect width="${total}" height="${total}" fill="#ffffff"/><g fill="#000000">${rects}</g></svg>`;
+            }
+
+            function drawOnCanvas(ctx, text, x, y, sizePx) {
+                const grid = buildMatrix(text);
+                if (!grid) return;
+                const n = grid.length;
+                const q = 2;
+                const total = n + q * 2;
+                const cell = sizePx / total;
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(x, y, sizePx, sizePx);
+                ctx.fillStyle = '#000000';
+                for (let r = 0; r < n; r++) {
+                    for (let c = 0; c < n; c++) {
+                        if (grid[r][c] === 1) {
+                            ctx.fillRect(
+                                Math.round(x + (c + q) * cell),
+                                Math.round(y + (r + q) * cell),
+                                Math.ceil(cell),
+                                Math.ceil(cell)
+                            );
+                        }
+                    }
+                }
+            }
+
+            return { toSVG, drawOnCanvas };
+        })();
+
         function escapeHtml(str) {
             return String(str || '')
                 .replace(/&/g, '&amp;')
@@ -623,9 +847,11 @@
 
         function buildPriceTagHTML(item) {
             const calc = calculateTagValues(item);
-            const codeText = escapeHtml(item.code || '');
+            const rawCode = String(item.code || '').trim();
+            const codeText = escapeHtml(rawCode);
             const nameText = escapeHtml(item.name || '');
             const pinText = escapeHtml(item.pin || '');
+            const qrSvg = rawCode ? QRGen.toSVG(rawCode) : '';
 
             return `
                 <div class="price-tag-card select-none flex flex-col justify-between">
@@ -647,13 +873,16 @@
 
                     <!-- Основное тело ценника -->
                     <div class="p-3 space-y-2.5">
-                        <!-- Артикул и Наименование -->
+                        <!-- Артикул + QR-код и Наименование -->
                         <div class="grid grid-cols-12 gap-2 items-stretch">
-                            <div class="col-span-5 border-[1.5px] border-black px-2 py-1.5 flex flex-col justify-center">
-                                <div class="text-[9px] font-extrabold uppercase tracking-wider text-neutral-600 leading-none mb-1">Артикул</div>
-                                <div class="text-[17px] sm:text-[18px] font-black tracking-wider leading-none tabular-nums">${codeText || '&nbsp;'}</div>
+                            <div class="col-span-6 border-[1.5px] border-black px-2 py-1.5 flex items-center justify-between gap-1.5">
+                                <div class="min-w-0 flex flex-col justify-center">
+                                    <div class="text-[9px] font-extrabold uppercase tracking-wider text-neutral-600 leading-none mb-1">Артикул</div>
+                                    <div class="text-[17px] sm:text-[18px] font-black tracking-wide leading-none tabular-nums">${codeText || '&nbsp;'}</div>
+                                </div>
+                                ${qrSvg ? `<div class="tag-qr-box shrink-0 w-10 h-10 bg-white">${qrSvg}</div>` : ''}
                             </div>
-                            <div class="col-span-7 border-[1.5px] border-black px-2 py-1.5 flex flex-col justify-center">
+                            <div class="col-span-6 border-[1.5px] border-black px-2 py-1.5 flex flex-col justify-center">
                                 <div class="text-[9px] font-extrabold uppercase tracking-wider text-neutral-600 leading-none mb-1">Наименование</div>
                                 <div class="text-[11px] font-bold leading-tight min-h-[22px] flex items-center">${nameText || '&nbsp;'}</div>
                             </div>
@@ -981,9 +1210,9 @@
             const innerW = w - pad * 2;
             let curY = subY + subH + 20;
 
-            // 3. Артикул и Наименование
+            // 3. Артикул + QR-код и Наименование
             const row3H = 74;
-            const artW = innerW * 0.42;
+            const artW = innerW * 0.49;
             const nameX = pad + artW + 14;
             const nameW = innerW - artW - 14;
 
@@ -999,9 +1228,15 @@
             ctx.fillText('АРТИКУЛ', pad + 12, curY + 10);
             ctx.fillText('НАИМЕНОВАНИЕ', nameX + 12, curY + 10);
 
+            const hasQr = Boolean(String(item.code || '').trim());
+            const qrSize = 58;
+            if (hasQr) {
+                QRGen.drawOnCanvas(ctx, String(item.code).trim(), pad + artW - qrSize - 8, curY + 8, qrSize);
+            }
+
             ctx.fillStyle = '#000000';
-            ctx.font = '900 28px Arial, sans-serif';
-            ctx.fillText(item.code || '', pad + 12, curY + 33, artW - 24);
+            ctx.font = '900 26px Arial, sans-serif';
+            ctx.fillText(item.code || '', pad + 12, curY + 34, hasQr ? (artW - qrSize - 26) : (artW - 24));
 
             ctx.font = 'bold 17px Arial, sans-serif';
             ctx.fillText(item.name || '', nameX + 12, curY + 37, nameW - 24);
